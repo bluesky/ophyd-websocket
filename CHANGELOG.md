@@ -7,7 +7,8 @@ Notable changes to ophyd-websocket, newest first. The format follows
 ## [Unreleased] — 0.1.1b1
 
 Merged from the `feat/ophyd-async` → `feat/h5-stream` → `feat/video-stream`
-→ `feat/qserver-auth` chain. Each sub-section below is one branch.
+→ `feat/qserver-auth` → `feat/h5-raw-socket` → `fix/socket-write-blocking`
+chain. Each sub-section below is one branch.
 
 ### Upgrading from 0.1.0
 
@@ -200,6 +201,51 @@ Merged from the `feat/ophyd-async` → `feat/h5-stream` → `feat/video-stream`
   the same moment on each `NumCaptured_RBV` update. h5py 3.16 / HDF5 2.0 then
   returned frame 0's data to one of them, so one view stayed stuck on the
   file's first frame.
+
+### Non-blocking writes and stream slowdown (`fix/socket-write-blocking`)
+
+#### Changed
+- `/device-socket` runs each `set` as its own background task, so a long
+  move no longer holds up later messages on the same socket (another
+  setpoint, a set on a different device, `unsubscribe`). Two quick sets to
+  the same device can therefore finish in either order.
+- Calls onto Bluesky's event loop are scheduled with
+  `run_coroutine_threadsafe()` and awaited, instead of blocking a worker
+  thread for the length of the call. Many moves at once no longer use up
+  the thread pool. If the Bluesky loop isn't running, the call raises
+  `RuntimeError("Bluesky event loop not running")`.
+- `/pv-socket` writes and `refresh` reads run in a thread, off the event
+  loop. A slow write no longer freezes every socket on the server. Sets go
+  through one queue per connection and finish in the order they were sent,
+  so a client can rely on the order of a sequence of writes (Finch's
+  detector ROI: `Capture` 0, offsets, sizes, `Capture` 1). When a client
+  disconnects, its queued sets get up to 10 s to finish
+  (`SET_DRAIN_TIMEOUT_S`), then are cancelled.
+- WebSocket per-message compression is off
+  (`uvicorn.run(..., ws_per_message_deflate=False)`). Browsers always
+  accept it, and compressing a ~4 MB detector frame took ~0.28 s on the
+  event loop, stalling every socket. Detector frames barely compress.
+
+#### Fixed
+- Frame workers for `/h5-socket`, `/h5-array-socket`, `/tiff-socket` and
+  `/camera-socket-shared` now unsubscribe when they stop. They called
+  ophyd's `clear_sub(sub_id)`, which takes the callback, not the
+  subscription id, and silently ignores an id. Every stream ever opened left
+  a worker on `NumCaptured_RBV` (or the camera's signals), and each new frame
+  was re-read and re-encoded by all of them, one at a time behind the HDF5
+  read lock. Frames got slower the longer the server ran (about 8 s per frame
+  after a day; now about 0.3–0.5 s, steady after 30 stream open/close
+  cycles). They now call `unsubscribe(sub_id)`, and a `stopped` flag drops
+  callbacks that were already queued.
+- The test fake's `clear_sub` now matches ophyd's signature; the old one
+  accepted an id, which hid the leak. Socket tests check that no
+  subscriptions remain after teardown, and `src/tests/test_worker_teardown.py`
+  checks it against real ophyd `Signal`s. New `/pv-socket` tests cover a
+  slow set not blocking the socket and sets finishing in order.
+
+#### Removed
+- `ophyd_websocket_ophyd_async_implementation_plan.md`, the design notes for
+  the ophyd-async work.
 
 ## [0.1.0]
 
