@@ -121,8 +121,17 @@ class FakeSignalBase:
         self.subscriptions.clear()
         self.subs_by_id.clear()
 
-    def clear_sub(self, sub_id):
-        self.cleared_subs.append(sub_id)
+    def clear_sub(self, cb, event_type=None):
+        """Remove ``cb`` (ophyd's signature: the callback, not a subscription id; an id
+        matches nothing, as in ophyd)."""
+        self.cleared_subs.append(cb)
+        for event, callbacks in list(self.subscriptions.items()):
+            if event_type is not None and event != event_type:
+                continue
+            if cb in callbacks:
+                callbacks.remove(cb)
+                if not callbacks:
+                    self.subscriptions.pop(event, None)
 
     def _reset_sub(self, event_type=None):
         self.reset_subs.append(event_type)

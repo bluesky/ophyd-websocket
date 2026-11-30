@@ -291,6 +291,7 @@ class SharedFileImageWorker:
     pending_force: bool = False
     last_file_path: str | None = None
     processing_task: asyncio.Task | None = None
+    stopped: bool = False
 
     async def start(self) -> tuple[bool, str | None]:
         try:
@@ -345,16 +346,23 @@ class SharedFileImageWorker:
         return True, None
 
     async def stop(self):
+        # Callbacks already scheduled on the loop (call_soon_threadsafe) still run after
+        # the unsubscribes below; this makes them no-ops.
+        self.stopped = True
+        # unsubscribe() takes the id subscribe() returned. (ophyd's clear_sub() takes the
+        # callback instead and silently ignores an id, which left every stopped worker
+        # re-reading and re-encoding the file on each new frame, all queued behind the
+        # one HDF5 read lock: frames got slower the longer the server ran.)
         if self.path_signal is not None and self.path_sub_id is not None:
             with contextlib.suppress(Exception):
-                self.path_signal.clear_sub(self.path_sub_id)
+                self.path_signal.unsubscribe(self.path_sub_id)
 
         for pv, signal in self.trigger_signals.items():
             sub_id = self.trigger_sub_ids.get(pv)
             if sub_id is None:
                 continue
             with contextlib.suppress(Exception):
-                signal.clear_sub(sub_id)
+                signal.unsubscribe(sub_id)
 
         if self.processing_task is not None:
             self.processing_task.cancel()
@@ -366,6 +374,8 @@ class SharedFileImageWorker:
             self.condition.notify_all()
 
     def _enqueue_file_path(self, file_path: str, force: bool = False):
+        if self.stopped:
+            return
         self.pending_file_path = file_path
         self.pending_force = self.pending_force or force
         self.last_file_path = file_path

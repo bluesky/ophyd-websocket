@@ -457,3 +457,73 @@ def test_set_reports_backend_failure(client, monkeypatch):
         ws.receive_json()
         ws.send_json({"action": "set", "pv": "IOC:m1", "value": 5})
         assert "motor jammed" in ws.receive_json()["error"]
+
+
+# --------------------------------------------------------------------------
+# Sets run off the event loop, in order
+# --------------------------------------------------------------------------
+
+class _SlowStatus:
+    """A set that takes ``seconds`` to complete, recording when it finished."""
+
+    def __init__(self, seconds, finished, name):
+        self.seconds = seconds
+        self.finished = finished
+        self.name = name
+
+    def wait(self, timeout=None):
+        import time
+
+        time.sleep(self.seconds)
+        self.finished.append(self.name)
+
+
+def _wait_for(condition, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return condition()
+
+
+def _slow_signals(monkeypatch, seconds_by_pv):
+    finished = []
+
+    class SlowSignal(FakeSignal):
+        def set(self, value, **kwargs):
+            self.set_calls.append(value)
+            return _SlowStatus(seconds_by_pv.get(self.pvname, 0), finished, f"{self.pvname}={value}")
+
+    monkeypatch.setattr(pv_socket, "EpicsSignal", lambda pv_name, name=None, **kw: SlowSignal(pv_name, name=name))
+    return finished
+
+
+def test_a_slow_set_does_not_block_the_socket(client, monkeypatch):
+    import time
+
+    finished = _slow_signals(monkeypatch, {"IOC:slow": 1.0})
+    with connect(client) as ws:
+        ws.send_json({"action": "subscribe", "pv": "IOC:slow"})
+        ws.receive_json()
+        ws.send_json({"action": "set", "pv": "IOC:slow", "value": 1})
+        started = time.monotonic()
+        ws.send_json({"action": "refresh"})
+        assert ws.receive_json() == {"message": "Refreshed all PVs"}
+        # The refresh was answered while the put was still waiting for completion.
+        assert time.monotonic() - started < 0.8
+        assert finished == []
+        assert _wait_for(lambda: finished == ["IOC:slow=1"])
+
+
+def test_sets_complete_in_the_order_they_were_sent(client, monkeypatch):
+    finished = _slow_signals(monkeypatch, {"IOC:a": 0.3})
+    with connect(client) as ws:
+        ws.send_json({"action": "subscribe", "pvs": ["IOC:a", "IOC:b"]})
+        ws.receive_json()
+        ws.send_json({"action": "set", "pv": "IOC:a", "value": 0})
+        ws.send_json({"action": "set", "pv": "IOC:b", "value": 256})
+        ws.send_json({"action": "set", "pv": "IOC:a", "value": 1})
+        assert _wait_for(lambda: len(finished) == 3)
+    # A slow first set is not overtaken by a fast second one.
+    assert finished == ["IOC:a=0", "IOC:b=256", "IOC:a=1"]

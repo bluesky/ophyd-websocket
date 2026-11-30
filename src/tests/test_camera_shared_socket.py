@@ -241,9 +241,10 @@ async def test_worker_stop_clears_all_subscriptions(shared_signals):
 
     await worker.stop()
 
-    assert shared_signals[ARRAY_PV].cleared_subs
+    # The callbacks are really gone, so a stopped worker never encodes another frame.
+    assert shared_signals[ARRAY_PV].subscriptions == {}
     for pv in PV_VALUES:
-        assert shared_signals[pv].cleared_subs, f"{pv} subscription was not cleared"
+        assert shared_signals[pv].subscriptions == {}, f"{pv} subscription was not removed"
 
 
 async def test_cleanup_removes_unused_worker(shared_signals):

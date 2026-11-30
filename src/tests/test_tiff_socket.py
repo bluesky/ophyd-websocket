@@ -419,7 +419,7 @@ async def test_worker_stop_clears_the_path_subscription(path_signal):
 
     await worker.stop()
 
-    assert path_signal[FILE_PATH_PV].cleared_subs
+    assert path_signal[FILE_PATH_PV].subscriptions == {}
 
 
 async def test_cleanup_removes_unused_worker(path_signal):

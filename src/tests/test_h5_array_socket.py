@@ -509,8 +509,9 @@ async def test_disconnect_releases_the_worker_and_its_subscriptions(signals):
 
     assert worker.sockets == set()
     assert h5_array_socket._workers == {}
-    assert signals[FILE_PATH_PV].cleared_subs
-    assert signals[NUM_CAPTURED_PV].cleared_subs
+    # The callbacks are really gone, so a stopped worker never re-reads the file.
+    assert signals[FILE_PATH_PV].subscriptions == {}
+    assert signals[NUM_CAPTURED_PV].subscriptions == {}
 
 
 def test_socket_reports_rgb_data_and_stays_open(client, monkeypatch, tmp_path):

@@ -218,8 +218,8 @@ def test_main_exports_startup_dir_and_runs_uvicorn(monkeypatch):
     calls = {}
 
     monkeypatch.setattr("sys.argv", ["server.py", "--startup-dir", "/opt/startup"])
-    monkeypatch.setattr(server.uvicorn, "run", lambda target, host, port: calls.update(
-        target=target, host=host, port=port
+    monkeypatch.setattr(server.uvicorn, "run", lambda target, host, port, **options: calls.update(
+        target=target, host=host, port=port, options=options
     ))
     monkeypatch.delenv("OAS_STARTUP_DIR", raising=False)
 
@@ -228,6 +228,8 @@ def test_main_exports_startup_dir_and_runs_uvicorn(monkeypatch):
     assert os.environ["OAS_STARTUP_DIR"] == "/opt/startup"
     assert calls["target"] == "ophyd_websocket.server:app"
     assert isinstance(calls["port"], int)
+    # Large frames must not be deflated on the event loop.
+    assert calls["options"].get("ws_per_message_deflate") is False
 
 
 # --------------------------------------------------------------------------

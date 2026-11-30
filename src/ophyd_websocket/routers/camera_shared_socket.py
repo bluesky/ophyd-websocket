@@ -189,6 +189,7 @@ class SharedCameraWorker:
     use_log_normalization: bool = True
     pending_raw_frame: Any | None = None
     processing_task: asyncio.Task | None = None
+    stopped: bool = False
     color_mode_enum_list: list[str] = field(default_factory=lambda: colorModeEnumList.copy())
     data_type_enum_list: list[str] = field(default_factory=lambda: dataTypeEnumList.copy())
 
@@ -239,9 +240,15 @@ class SharedCameraWorker:
         return True, None
 
     async def stop(self):
+        # Callbacks already scheduled on the loop still run after the unsubscribes below;
+        # this makes them no-ops.
+        self.stopped = True
+        # unsubscribe() takes the id subscribe() returned; ophyd's clear_sub() takes the
+        # callback and silently ignores an id, which kept stopped workers encoding every
+        # frame (see SharedFileImageWorker.stop).
         if self.array_signal is not None and self.array_sub_id is not None:
             try:
-                self.array_signal.clear_sub(self.array_sub_id)
+                self.array_signal.unsubscribe(self.array_sub_id)
             except Exception:
                 pass
 
@@ -250,7 +257,7 @@ class SharedCameraWorker:
             if sub_id is None:
                 continue
             try:
-                signal.clear_sub(sub_id)
+                signal.unsubscribe(sub_id)
             except Exception:
                 pass
 
@@ -264,6 +271,8 @@ class SharedCameraWorker:
             self.condition.notify_all()
 
     def _update_settings_from_signals(self):
+        if self.stopped:
+            return
         try:
             color_mode_value = self.setting_signals["colorMode"].get()
             data_type_value = self.setting_signals["dataType"].get()
@@ -282,6 +291,8 @@ class SharedCameraWorker:
         asyncio.create_task(self._notify_update())
 
     def _enqueue_latest_raw_frame(self, raw_frame):
+        if self.stopped:
+            return
         self.pending_raw_frame = raw_frame
         if self.processing_task is None or self.processing_task.done():
             self.processing_task = asyncio.create_task(self._process_latest_frames())

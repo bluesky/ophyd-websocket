@@ -419,7 +419,9 @@ def main():
 
     log_environment_and_startup_info(args.startup_dir)
 
-    uvicorn.run("ophyd_websocket.server:app", host=host, port=port)
+    # No permessage-deflate: frames are large, noisy and barely compress, and deflating them
+    # runs on the event loop (about 0.28 s per 4 MB detector frame), stalling every socket.
+    uvicorn.run("ophyd_websocket.server:app", host=host, port=port, ws_per_message_deflate=False)
 
 
 if __name__ == "__main__":

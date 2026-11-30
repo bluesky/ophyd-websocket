@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import numpy as np
 import uvicorn
@@ -11,6 +12,9 @@ from ..auth import authenticate_websocket, authorize_ws_write, is_auth_message
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# How long a closing socket waits for its queued sets to finish before dropping them.
+SET_DRAIN_TIMEOUT_S = 10.0
 
 def _serialize_pv_value(value):
     if isinstance(value, np.ndarray):
@@ -251,8 +255,9 @@ async def websocket_endpoint(websocket: WebSocket):
         )
 
     async def handleRefresh():
-        for pv_name in subscriptions:
-            subscriptions[pv_name].get()
+        # Blocking CA reads: off the event loop, which every socket shares.
+        signals = list(subscriptions.values())
+        await asyncio.to_thread(lambda: [signal.get() for signal in signals])
         await websocket.send_json({"message": "Refreshed all PVs"})
 
     async def handleSet(data):
@@ -296,16 +301,42 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_json({"error": f"Value {value} is outside of limits for PV {pv_name}. Low limit: {low_limit}, High limit: {high_limit}"})
                     return
 
-        try:
+        def _write():
             if isinstance(value, str):
                 signal.put(value, wait=True, timeout=timeout, use_complete=True)
             else:
                 signal.set(value).wait(timeout=timeout)
+
+        try:
+            # A put waits for completion (up to `timeout`). On the event loop that would
+            # freeze every socket in the server for that long, so it runs on a thread.
+            await asyncio.to_thread(_write)
         except Exception as error:
             await websocket.send_json({"error": f"Could not set value of {pv_name} to {value}: {str(error)}"})
 
     subscriptions = {}
     sub_handles = {}
+
+    # Sets are queued and run one at a time, in the order they arrived, by `_set_worker`:
+    # the receive loop never waits on a put, but a client's writes still land in order
+    # (e.g. closing a capture file, changing a detector ROI, reopening it).
+    set_queue: asyncio.Queue = asyncio.Queue()
+
+    async def _set_worker():
+        while True:
+            data = await set_queue.get()
+            if data is None:  # sentinel from teardown: everything queued before it is done
+                return
+            try:
+                await handleSet(data)
+            except (WebSocketDisconnect, RuntimeError):
+                logger.debug(f"Connection closed before set of {data.get('pv')} completed")
+            except Exception as e:
+                logger.error(f"Unexpected error during set: {str(e)}", exc_info=True)
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({"error": f"Unexpected error: {str(e)}"})
+
+    set_worker_task = asyncio.create_task(_set_worker())
 
     try:
         async with session.guard(websocket):
@@ -342,7 +373,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     elif action == "refresh":
                         await handleRefresh()
                     elif action == "set":
-                        await handleSet(data)
+                        set_queue.put_nowait(data)
 
                 except json.JSONDecodeError:
                     await websocket.send_json({"error": "Invalid JSON format"})
@@ -354,6 +385,15 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         logger.error(f"Error in websocket loop: {str(e)}", exc_info=True)
     finally:
+        # Let sets the client already sent finish (a client may send a set and close at
+        # once), but don't hang on a stuck one; then tear the subscriptions down.
+        set_queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(set_worker_task, SET_DRAIN_TIMEOUT_S)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            set_worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await set_worker_task
         # Drop every subscription this connection created so no CA monitor
         # outlives the socket and fires a callback into a dead event loop.
         for pv_name in list(subscriptions):

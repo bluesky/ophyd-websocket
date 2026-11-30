@@ -472,8 +472,9 @@ async def test_stop_clears_every_subscription(signals):
 
     await worker.stop()
 
-    assert signals[FILE_PATH_PV].cleared_subs
-    assert signals[NUM_CAPTURED_PV].cleared_subs
+    # The callbacks are really gone, so a stopped worker never re-reads the file.
+    assert signals[FILE_PATH_PV].subscriptions == {}
+    assert signals[NUM_CAPTURED_PV].subscriptions == {}
 
 
 async def test_cleanup_removes_unused_worker_but_keeps_live_ones(signals):
