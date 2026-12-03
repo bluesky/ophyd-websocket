@@ -227,6 +227,27 @@ chain. Each sub-section below is one branch.
   event loop, stalling every socket. Detector frames barely compress.
 
 #### Fixed
+- A second `set` on the same plain EPICS PV was silently dropped. Numeric
+  writes used ophyd's `signal.set(value).wait(timeout)`, which keeps polling
+  in a background thread until the readback *exactly* equals the value sent
+  (no tolerance, no timeout of its own; `.wait()` only stops waiting). On a
+  PV that stores the value slightly differently (a float32 record where
+  `1.1` reads back as `1.100000023841858`, a value clamped by DRVH/DRVL, a
+  rounding record) that thread never ended, and every later `set()` on the
+  signal failed with "Another set() call is still in progress". The error
+  was sent to the client but never logged. `/pv-socket` and `/device-socket`
+  (plain `EpicsSignal` targets) now write through `put_and_wait()` in
+  `device_adapters/classic.py`: a Channel Access put-callback write that
+  waits for the IOC to report completion and raises on timeout. Plain
+  `put(wait=True)` was not used because a timed-out put only returns a
+  failure code that ophyd discards, so it would look successful.
+  Positioners (`EpicsMotor`, `PseudoPositioner`) still use `set()`, which
+  finishes when the move does.
+- A plain-signal write on `/device-socket` with no `timeout` now gives up
+  after 30 s (`DEFAULT_SIGNAL_PUT_TIMEOUT_S`) instead of possibly holding a
+  worker thread forever. `/pv-socket` still defaults to 1 s. A failed set is
+  logged as a warning, and each write logs its value and readback at debug
+  level.
 - Frame workers for `/h5-socket`, `/h5-array-socket`, `/tiff-socket` and
   `/camera-socket-shared` now unsubscribe when they stop. They called
   ophyd's `clear_sub(sub_id)`, which takes the callback, not the
