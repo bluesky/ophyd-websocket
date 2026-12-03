@@ -8,6 +8,7 @@ from ophyd import EpicsSignalRO, EpicsSignal
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, FastAPI
 
 from ..auth import authenticate_websocket, authorize_ws_write, is_auth_message
+from ..device_adapters.classic import put_and_wait
 
 logger = logging.getLogger(__name__)
 
@@ -302,17 +303,23 @@ async def websocket_endpoint(websocket: WebSocket):
                     return
 
         def _write():
-            if isinstance(value, str):
-                signal.put(value, wait=True, timeout=timeout, use_complete=True)
-            else:
-                signal.set(value).wait(timeout=timeout)
+            # CA put-callback write, not `signal.set()`, which can get stuck for good
+            # and refuse every later set on this PV; see put_and_wait.
+            put_and_wait(signal, value, timeout)
 
+        logger.debug(
+            "set %s -> %r (%s), timeout=%s, readback before=%r",
+            pv_name, value, type(value).__name__, timeout, signal._readback,
+        )
         try:
             # A put waits for completion (up to `timeout`). On the event loop that would
             # freeze every socket in the server for that long, so it runs on a thread.
             await asyncio.to_thread(_write)
         except Exception as error:
+            logger.warning("set %s -> %r failed: %r", pv_name, value, error)
             await websocket.send_json({"error": f"Could not set value of {pv_name} to {value}: {str(error)}"})
+            return
+        logger.debug("set %s -> %r complete, readback after=%r", pv_name, value, signal._readback)
 
     subscriptions = {}
     sub_handles = {}

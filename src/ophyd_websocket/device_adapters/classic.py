@@ -12,10 +12,38 @@ from typing import Any, Callable, Optional
 import numpy as np
 from ophyd import EpicsMotor, EpicsSignal, EpicsSignalRO
 from ophyd.pseudopos import PseudoPositioner
+from ophyd.status import Status
 
 from .base import DeviceAdapter
 
 logger = logging.getLogger(__name__)
+
+# Used when the caller gives no timeout for a plain-signal put: without one, a put
+# whose completion callback never arrives (e.g. the IOC drops off) would hold its
+# worker thread forever. Matches pyepics' own default put-wait timeout.
+DEFAULT_SIGNAL_PUT_TIMEOUT_S = 30.0
+
+
+def put_and_wait(signal: EpicsSignal, value: Any, timeout: Optional[float]) -> None:
+    """Write ``value`` to an EPICS signal and block until the IOC reports the put
+    has completed (CA put-callback), raising on timeout. Call it off the event loop.
+
+    Use this instead of ``signal.set(value).wait(...)``. Unless the signal was
+    built with ``put_complete=True``, ``set()`` polls in a background thread until
+    the readback *exactly* equals ``value`` (no tolerance by default), and that
+    thread has no timeout of its own: ``.wait(timeout)`` only stops waiting on it.
+    On a PV that stores the value slightly differently (a float32 record, a value
+    clamped by DRVH/DRVL, a rounding record) the thread never ends, and every later
+    ``set()`` on that signal raises "Another set() call is still in progress".
+
+    It also avoids ``signal.put(..., wait=True)``, which on timeout only returns a
+    failure code that ophyd throws away, so a timed-out put would look successful.
+    """
+    if timeout is None:
+        timeout = DEFAULT_SIGNAL_PUT_TIMEOUT_S
+    status = Status(signal, timeout=timeout)
+    signal.put(value, use_complete=True, callback=lambda **_: status.set_finished())
+    status.wait()
 
 
 class ClassicOphydAdapter(DeviceAdapter):
@@ -48,7 +76,20 @@ class ClassicOphydAdapter(DeviceAdapter):
     ) -> None:
         target = self._resolve_target(component)
 
-        if isinstance(value, str):
+        if isinstance(target, EpicsSignal):
+            # A plain PV: put-callback write; see put_and_wait for why not set().
+            # Positioners (EpicsMotor, PseudoPositioner, ...) keep set() below: their
+            # set() finishes when the move does instead of comparing the readback.
+            logger.debug(
+                "set %s -> %r (%s), timeout=%s, readback before=%r",
+                target.name, value, type(value).__name__, timeout, target._readback,
+            )
+            await asyncio.to_thread(put_and_wait, target, value, timeout)
+            logger.debug(
+                "set %s -> %r complete, readback after=%r",
+                target.name, value, target._readback,
+            )
+        elif isinstance(value, str):
             await asyncio.to_thread(
                 target.put, value, wait=True, timeout=timeout, use_complete=True
             )
